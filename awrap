@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""awrap — run an executable in a confined bubblewrap sandbox.
+
+Limits filesystem access to standard system paths (read-only) and the
+current working directory (read-write by default).  The user's home
+directory is NOT accessible from inside the sandbox.
+"""
+
+import os
+import shutil
+import shlex
+import subprocess
+import sys
+import time
+
+BWRAP = "bwrap"
+
+# Root-level directories that are symlinks on merged-usr systems.
+# Recreated as symlinks inside the sandbox; bind-mounted if real dirs.
+SYSTEM_LINK_DIRS = ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"]
+
+# Paths already mounted inside the sandbox (used for coverage checks).
+MOUNTED_PATHS = ["/usr", "/etc"] + SYSTEM_LINK_DIRS
+
+HELP_TEXT = """\
+Usage: awrap [OPTIONS] [--] COMMAND [ARGS...]
+
+Run COMMAND inside a confined bubblewrap sandbox.
+
+The program can only access:
+  - Standard system paths (/usr, /etc, /bin, /lib, ...)  [read-only]
+  - The current working directory                          [read-write]
+
+Your home directory is NOT accessible from inside the sandbox.
+
+Options:
+  --bind DIR    Also mount DIR read-write inside the sandbox
+  --ro-bind DIR Also mount DIR read-only inside the sandbox
+  --ro          Mount the current directory read-only
+  --no-net      Disable network access
+  --dry-run     Print the bwrap command instead of running it
+  -h, --help    Show this help message
+
+Examples:
+  awrap ls -la
+  awrap python3 script.py
+  awrap -- cat ~/.bashrc          # fails: home not accessible
+  awrap --no-net -- curl https://example.com
+  awrap --ro-bind ~/.config/opencode --ro-bind ~/node_modules -- \\
+        ~/node_modules/.bin/opencode
+  awrap --dry-run -- ls -la
+"""
+
+
+def die(msg, code=1):
+    print(f"awrap: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def resolve_executable(cmd):
+    """Resolve *cmd* to an absolute executable path, or None."""
+    if "/" in cmd:
+        path = os.path.abspath(cmd)
+    else:
+        path = shutil.which(cmd)
+    if path and os.path.isfile(path) and os.access(path, os.X_OK):
+        return path
+    return None
+
+
+def get_libraries(exe):
+    """Return shared-library paths required by *exe* (via ldd)."""
+    libs = []
+    try:
+        result = subprocess.run(
+            ["ldd", exe], capture_output=True, text=True, timeout=10
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return libs
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if "=>" in line:
+            rhs = line.split("=>", 1)[1].strip()
+            if rhs.startswith("/"):
+                path = rhs.split("(")[0].strip()
+                if path and os.path.isfile(path):
+                    libs.append(path)
+        elif line.startswith("/") and "(" in line:
+            path = line.split("(")[0].strip()
+            if path and os.path.isfile(path):
+                libs.append(path)
+    return libs
+
+
+def is_covered(path, extra_bind_paths=None):
+    """True if *path* is already reachable inside the sandbox."""
+    real = os.path.realpath(path)
+    cwd_real = os.path.realpath(os.getcwd())
+    if real == cwd_real or real.startswith(cwd_real + os.sep):
+        return True
+    for sp in MOUNTED_PATHS:
+        sp_real = os.path.realpath(sp)
+        if real == sp_real or real.startswith(sp_real + os.sep):
+            return True
+    for sp in extra_bind_paths or []:
+        sp_real = os.path.realpath(sp)
+        if real == sp_real or real.startswith(sp_real + os.sep):
+            return True
+    return False
+
+
+def build_bwrap_args(exe, exe_args, cwd, ro_cwd, no_net, extra_binds):
+    """Construct the complete bwrap argument list."""
+    args = []
+
+    # --- Namespace isolation (network shared unless --no-net) ---------------
+    args += ["--unshare-all"]
+    if not no_net:
+        args += ["--share-net"]
+
+    # --- System paths (merged-usr aware) -----------------------------------
+    args += ["--ro-bind", "/usr", "/usr"]
+    for d in SYSTEM_LINK_DIRS:
+        if os.path.islink(d):
+            args += ["--symlink", os.readlink(d), d]
+        elif os.path.isdir(d):
+            args += ["--ro-bind-try", d, d]
+
+    # --- Configuration ------------------------------------------------------
+    args += ["--ro-bind", "/etc", "/etc"]
+
+    # --- Kernel filesystems -------------------------------------------------
+    args += ["--proc", "/proc", "--dev", "/dev", "--ro-bind-try", "/sys", "/sys"]
+
+    # --- Scratch & runtime space --------------------------------------------
+    args += ["--tmpfs", "/tmp", "--tmpfs", "/run"]
+
+    # --- DNS (resolv.conf often symlinks into /run) -------------------------
+    resolv_real = os.path.realpath("/etc/resolv.conf")
+    if resolv_real.startswith("/run/"):
+        parent = os.path.dirname(resolv_real)
+        args += ["--dir", parent, "--ro-bind-try", resolv_real, resolv_real]
+
+    # --- Current working directory (the only writable space) ----------------
+    if ro_cwd:
+        args += ["--ro-bind", cwd, cwd]
+    else:
+        args += ["--bind", cwd, cwd]
+
+    # --- Extra user-specified binds -----------------------------------------
+    for path, read_only in extra_binds:
+        if read_only:
+            args += ["--ro-bind", path, path]
+        else:
+            args += ["--bind", path, path]
+
+    # --- Executable & non-standard libraries -------------------------------
+    bind_roots = [p for p, _ in extra_binds]
+    extra = []
+    if not is_covered(exe, bind_roots):
+        extra.append(exe)
+    for lib in get_libraries(exe):
+        if not is_covered(lib, bind_roots) and lib not in extra:
+            extra.append(lib)
+    for path in extra:
+        args += ["--ro-bind", path, path]
+
+    # --- Runtime setup ------------------------------------------------------
+    home = os.path.expanduser("~")
+    args += [
+        "--die-with-parent", "--chdir", cwd,
+        "--dir", home,
+        "--setenv", "HOME", home,
+        "--setenv", "TMPDIR", "/tmp",
+    ]
+
+    # --- The command itself -------------------------------------------------
+    # Symlinked launchers (e.g. ~/.local/bin/pi) may not be mounted; run the target.
+    args += ["--", os.path.realpath(exe)] + exe_args
+    return args
+
+
+def parse_opts(argv):
+    """Parse awrap options before the command.
+
+    Returns (ro_cwd, no_net, dry_run, extra_binds, command, command_args).
+    extra_binds is a list of (path, read_only) tuples.
+    """
+    ro_cwd = no_net = dry_run = False
+    extra_binds = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            i += 1
+            break
+        elif a in ("-h", "--help"):
+            print(HELP_TEXT, end="")
+            sys.exit(0)
+        elif a in ("--bind", "--ro-bind"):
+            if i + 1 >= len(argv):
+                die(f"{a} requires a path argument")
+            bind_path = os.path.expanduser(argv[i + 1])
+            bind_path = os.path.abspath(bind_path)
+            if not os.path.exists(bind_path):
+                die(f"{a}: path does not exist: {bind_path}")
+            extra_binds.append((bind_path, a == "--ro-bind"))
+            i += 1
+        elif a == "--ro":
+            ro_cwd = True
+        elif a == "--no-net":
+            no_net = True
+        elif a == "--dry-run":
+            dry_run = True
+        elif a.startswith("-"):
+            die(f"unknown option: {a}")
+        else:
+            break
+        i += 1
+
+    if i >= len(argv):
+        die("no command specified")
+
+    return ro_cwd, no_net, dry_run, extra_binds, argv[i], argv[i + 1:]
+
+
+def read_proc(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def explain_bwrap_failure(stderr):
+    """Print user guidance for a bwrap that cannot create a sandbox."""
+    p = lambda m="": print(m, file=sys.stderr)
+    p("awrap: bubblewrap cannot create a user namespace on this system.")
+    if stderr.strip():
+        p(f"  bwrap said: {stderr.strip().splitlines()[-1]}")
+    p()
+    hints = []
+    if read_proc("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1":
+        hints.append((
+            "AppArmor restricts unprivileged user namespaces (Ubuntu 23.10+).",
+            [
+                "Allow bwrap only (preferred):",
+                "  sudo tee /etc/apparmor.d/bwrap <<'EOF'",
+                "  abi <abi/4.0>,",
+                "  include <tunables/global>",
+                "  profile bwrap /usr/bin/bwrap flags=(unconfined) {",
+                "    userns,",
+                "  }",
+                "  EOF",
+                "  sudo apparmor_parser -r /etc/apparmor.d/bwrap",
+                "Or disable the restriction system-wide:",
+                "  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0",
+                "  (persist via a file in /etc/sysctl.d/)",
+            ],
+        ))
+    if read_proc("/proc/sys/kernel/unprivileged_userns_clone") == "0":
+        hints.append((
+            "kernel.unprivileged_userns_clone is 0 (Debian/Arch-style kernels).",
+            [
+                "  sudo sysctl -w kernel.unprivileged_userns_clone=1",
+                "  (persist via a file in /etc/sysctl.d/)",
+            ],
+        ))
+    if read_proc("/proc/sys/user/max_user_namespaces") == "0":
+        hints.append((
+            "user.max_user_namespaces is 0.",
+            [
+                "  sudo sysctl -w user.max_user_namespaces=15000",
+                "  (persist via a file in /etc/sysctl.d/)",
+            ],
+        ))
+    if not hints:
+        hints.append((
+            "No known sysctl/AppArmor restriction detected.",
+            [
+                "Check that the kernel has CONFIG_USER_NS enabled, that you run",
+                "outside another container that blocks namespaces (Docker needs",
+                "--security-opt seccomp=unconfined or similar), and that",
+                "/etc/subuid is not required by your setup.",
+            ],
+        ))
+    for title, lines in hints:
+        p(f"- {title}")
+        for line in lines:
+            p(f"    {line}")
+        p()
+
+
+def check_bwrap():
+    """Verify bwrap is installed and can create a sandbox; exit with guidance if not."""
+    if shutil.which(BWRAP) is None:
+        die("bwrap not found — install it, e.g. 'sudo apt install bubblewrap' "
+            "(Debian/Ubuntu), 'sudo dnf install bubblewrap' (Fedora) or "
+            "'sudo pacman -S bubblewrap' (Arch)", 127)
+    try:
+        r = subprocess.run(
+            [BWRAP, "--unshare-user", "--ro-bind", "/", "/", "true"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        return
+    if r.returncode != 0:
+        explain_bwrap_failure(r.stderr)
+        sys.exit(1)
+
+
+def main():
+    ro_cwd, no_net, dry_run, extra_binds, command, command_args = parse_opts(sys.argv[1:])
+
+    cwd = os.getcwd()
+    if cwd == "/":
+        die("refusing to sandbox from / — cd into a working directory first")
+
+    exe = resolve_executable(command)
+    if exe is None:
+        die(f"command not found or not executable: {command}")
+
+    # --- HACK: auto-bind known app dirs + git config ------------------------
+    home = os.path.expanduser("~")
+    _j = os.path.join
+
+    APP_BINDS = {
+        "opencode": [
+            (_j(home, ".config", "opencode"), False, True),
+            (_j(home, ".local", "share", "opencode"), False, True),
+            (_j(home, ".local", "state", "opencode"), False, True),
+            (_j(home, ".cache", "opencode"), False, True),
+            (_j(home, "node_modules"), True, True),
+            (_j(home, ".gitconfig"), True, False),
+            (_j(home, ".config", "gh"), True, False),
+        ],
+        "pi": [
+            (_j(home, ".pi"), False, True),
+            (_j(home, "node_modules"), False, True),
+            (_j(home, ".gitconfig"), True, False),
+            (_j(home, ".config", "gh"), True, False),
+        ],
+        "claude": [
+            (_j(home, ".local", "bin"), True, True),
+            (_j(home, ".local", "share", "claude"), True, True),
+            (_j(home, ".claude"), False, True),
+            (_j(home, ".claude.json"), False, True),
+            (_j(home, ".gitconfig"), True, False),
+        ],
+    }
+
+    exe_base = os.path.basename(exe)
+    app_name = None
+    for name in APP_BINDS:
+        # Short names such as "pi" must match exactly to avoid e.g. "api".
+        if exe_base == name or (len(name) > 2 and exe_base.endswith(name)):
+            app_name = name
+            break
+
+    if app_name:
+        existing = {os.path.realpath(p) for p, _ in extra_binds}
+        added = []
+        for d, ro, required in APP_BINDS[app_name]:
+            real_d = os.path.realpath(d)
+            if real_d in existing:
+                continue
+            if os.path.isdir(d) or os.path.isfile(d):
+                extra_binds.append((d, ro))
+                added.append(("--ro-bind" if ro else "--bind", d))
+                existing.add(real_d)
+            elif required:
+                parent = os.path.dirname(d)
+                if not os.path.isdir(parent):
+                    os.makedirs(parent, exist_ok=True)
+                if d.endswith(".json"):
+                    open(d, "a").close()
+                else:
+                    os.makedirs(d, exist_ok=True)
+                extra_binds.append((d, ro))
+                added.append(("--ro-bind" if ro else "--bind", d))
+                existing.add(real_d)
+        if added and not dry_run:
+            print(f"awrap: detected {app_name} — auto-binding:", file=sys.stderr)
+            for flag, d in added:
+                print(f"  {flag} {d}", file=sys.stderr)
+            time.sleep(0.3)
+
+    if not dry_run:
+        check_bwrap()
+
+    bwrap_args = build_bwrap_args(exe, command_args, cwd, ro_cwd, no_net, extra_binds)
+    full_cmd = [BWRAP] + bwrap_args
+
+    if dry_run:
+        print(" ".join(shlex.quote(a) for a in full_cmd))
+        sys.exit(0)
+
+    try:
+        os.execvp(BWRAP, full_cmd)
+    except FileNotFoundError:
+        die("bwrap not found — install the 'bubblewrap' package", 127)
+
+
+if __name__ == "__main__":
+    main()
